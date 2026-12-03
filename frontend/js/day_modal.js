@@ -517,11 +517,14 @@ const DayModal = {
         const closedGrouped = tradingGrouped.filter(g => g.status === 'CLOSED');
 
         let netPnl = closedRawTrades.reduce((acc, t) => acc + (t.realized_pnl || 0), 0);
+        let closedComm = closedRawTrades.reduce((acc, t) => acc + (t.ib_commission || 0), 0);
         if (Math.abs(netPnl) < 1e-6 && closedGrouped.length > 0) {
             netPnl = closedGrouped.reduce((acc, g) => acc + (g.net_pnl || 0), 0);
+            closedComm = closedGrouped.reduce((acc, g) => acc + (g.commission || 0), 0);
         }
         const totalComm = rawTrades.reduce((acc, t) => acc + (t.ib_commission || 0), 0);
-        const grossPnl = netPnl + totalComm;
+        const hasClosedTrades = closedRawTrades.length > 0 || closedGrouped.length > 0;
+        const grossPnl = hasClosedTrades ? (netPnl + closedComm) : 0;
 
         // Grouped metrics
         const winCount = closedGrouped.filter(g => (g.net_pnl || 0) > 0).length;
@@ -551,7 +554,7 @@ const DayModal = {
                 </div>
                 <div class="modal-kpi-card">
                     <span class="modal-kpi-label">${STRINGS.modal?.summaryCount || 'Round-Trip Trades'}</span>
-                    <span class="modal-kpi-val mono">${tradingGrouped.length} <span class="modal-kpi-sub">(${tradingRawTrades.length} fills)</span></span>
+                    <span class="modal-kpi-val mono">${closedGrouped.length} <span class="modal-kpi-sub">(${tradingRawTrades.length} fills)</span></span>
                 </div>
                 <div class="modal-kpi-card">
                     <span class="modal-kpi-label">${STRINGS.modal?.summaryWinRate || 'Win Rate'}</span>

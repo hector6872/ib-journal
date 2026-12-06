@@ -326,6 +326,7 @@ const DayModal = {
             fills.sort((a, b) => (a.trade_time || '00:00:00').localeCompare(b.trade_time || '00:00:00'));
 
             let pos = 0.0;
+            let openComm = 0.0;
             let current = null;
             let tradeIdx = 1;
 
@@ -385,6 +386,7 @@ const DayModal = {
                     current.entry_qty += absQty;
                     current.entry_val += absQty * price;
                     pos += absQty;
+                    openComm += comm;
                     fill._is_entry = true;
                     fill._gross_pnl = 0.0;
                     fill._roi_pct = null;
@@ -399,19 +401,26 @@ const DayModal = {
                     const fx = fill.fx_rate_to_base || current.fx_rate_to_base || 1;
                     const priceDiff = current.is_initial_buy ? (price - prevEntryPrice) : (prevEntryPrice - price);
                     fill._gross_roi_pct = prevEntryPrice > 0 ? (priceDiff / prevEntryPrice) * 100 : 0.0;
+                    const entryCommShare = pos > 1e-6 ? (Math.min(absQty, pos) / pos) * openComm : 0.0;
+                    openComm = Math.max(0.0, openComm - entryCommShare);
                     fill._gross_pnl = (fill.realized_pnl !== 0 && fill.realized_pnl !== null && fill.realized_pnl !== undefined)
-                        ? (fill.realized_pnl + (fill.ib_commission || 0))
+                        ? (fill.realized_pnl + (fill.ib_commission || 0) + entryCommShare)
                         : (priceDiff * absQty * mult * fx);
                     const fillNotional = prevEntryPrice * absQty * mult * fx;
                     const fillNetPnl = (fill.realized_pnl !== 0 && fill.realized_pnl !== null && fill.realized_pnl !== undefined)
                         ? fill.realized_pnl
-                        : (fill._gross_pnl - comm);
+                        : (fill._gross_pnl - comm - entryCommShare);
                     fill._roi_pct = fillNotional > 0 ? (fillNetPnl / fillNotional) * 100 : fill._gross_roi_pct;
                     fill._net_roi_pct = fill._roi_pct;
                     if (pos <= 0) {
                         pos = 0.0;
+                        openComm = 0.0;
                     } else {
                         pos -= absQty;
+                        if (pos <= 1e-6) {
+                            pos = 0.0;
+                            openComm = 0.0;
+                        }
                     }
                 }
 
@@ -517,11 +526,12 @@ const DayModal = {
         const closedGrouped = tradingGrouped.filter(g => g.status === 'CLOSED');
 
         let netPnl = closedRawTrades.reduce((acc, t) => acc + (t.realized_pnl || 0), 0);
-        let closedComm = closedRawTrades.reduce((acc, t) => acc + (t.ib_commission || 0), 0);
         if (Math.abs(netPnl) < 1e-6 && closedGrouped.length > 0) {
             netPnl = closedGrouped.reduce((acc, g) => acc + (g.net_pnl || 0), 0);
-            closedComm = closedGrouped.reduce((acc, g) => acc + (g.commission || 0), 0);
         }
+        const closedComm = closedGrouped.length > 0
+            ? closedGrouped.reduce((acc, g) => acc + (g.commission || 0), 0)
+            : closedRawTrades.reduce((acc, t) => acc + (t.ib_commission || 0), 0);
         const totalComm = rawTrades.reduce((acc, t) => acc + (t.ib_commission || 0), 0);
         const hasClosedTrades = closedRawTrades.length > 0 || closedGrouped.length > 0;
         const grossPnl = hasClosedTrades ? (netPnl + closedComm) : 0;

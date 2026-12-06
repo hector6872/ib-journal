@@ -1735,6 +1735,60 @@ class TestNormalizationAndDeduplication(unittest.TestCase):
         self.assertAlmostEqual(day_26["pnl"], -10.69, places=2)
         self.assertAlmostEqual(month_cal["total_net_pnl"], -10.69, places=2)
 
+    def test_closing_fill_gross_pnl_includes_entry_commission(self):
+        """
+        Tests that when IBKR provides settled realized_pnl (which is net of both
+        opening and closing commissions), group_executions_to_trades computes
+        _gross_pnl on the closing fill including both opening and closing fees.
+        """
+        from backend.analytics import get_day_trades, group_executions_to_trades
+
+        trades = [
+            {
+                "ib_exec_id": "SPY_OPEN_1",
+                "trade_id": "SPY_OPEN_1",
+                "symbol": "SPY 04DEC26 724 P",
+                "description": "SPY 04DEC26 724 P",
+                "asset_category": "OPT",
+                "buy_sell": "BUY",
+                "quantity": 1.0,
+                "trade_price": 0.31,
+                "ib_commission": 1.02,
+                "realized_pnl": 0.0,
+                "trade_date": "2026-12-04",
+                "trade_time": "15:22:14",
+                "open_close_indicator": "O",
+            },
+            {
+                "ib_exec_id": "SPY_CLOSE_2",
+                "trade_id": "SPY_CLOSE_2",
+                "symbol": "SPY 04DEC26 724 P",
+                "description": "SPY 04DEC26 724 P",
+                "asset_category": "OPT",
+                "buy_sell": "SELL",
+                "quantity": -1.0,
+                "trade_price": 0.41,
+                "ib_commission": 0.66,
+                "realized_pnl": 8.32,
+                "trade_date": "2026-12-04",
+                "trade_time": "15:30:30",
+                "open_close_indicator": "C",
+            },
+        ]
+        upsert_trades(trades)
+
+        day_trades = get_day_trades("2026-12-04")
+        grouped = group_executions_to_trades(day_trades)
+
+        self.assertEqual(len(grouped), 1)
+        g = grouped[0]
+        self.assertAlmostEqual(g["net_pnl"], 8.32, places=2)
+        self.assertAlmostEqual(g["commission"], 1.68, places=2)
+        self.assertAlmostEqual(g["gross_pnl"], 10.00, places=2)
+
+        closing_fill = next(f for f in day_trades if f["ib_exec_id"] == "SPY_CLOSE_2")
+        self.assertAlmostEqual(closing_fill["_gross_pnl"], 10.00, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

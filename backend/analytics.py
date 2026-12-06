@@ -2179,6 +2179,7 @@ def group_executions_to_trades(executions: List[Dict[str, Any]]) -> List[Dict[st
 
     for symbol, fills in trades_by_symbol.items():
         pos = 0.0
+        open_comm = 0.0
         current_trade: Optional[Dict[str, Any]] = None
         trade_idx = 1
 
@@ -2267,6 +2268,7 @@ def group_executions_to_trades(executions: List[Dict[str, Any]]) -> List[Dict[st
                 current_trade["entry_qty"] += fill_abs_qty
                 current_trade["entry_val"] += fill_abs_qty * price
                 pos += fill_abs_qty
+                open_comm += comm
             else:
                 fill["_is_entry"] = False
                 prev_entry_price = (
@@ -2278,9 +2280,15 @@ def group_executions_to_trades(executions: List[Dict[str, Any]]) -> List[Dict[st
                 mult = 100.0 if current_trade.get("asset_category") == "OPT" else 1.0
                 pdiff = (price - prev_entry_price) if current_trade["is_initial_buy"] else (prev_entry_price - price)
                 fill["_gross_roi_pct"] = round((pdiff / prev_entry_price) * 100.0, 2) if prev_entry_price > 0 else 0.0
-                fill["_gross_pnl"] = round(pnl + comm, 2) if abs(pnl) > 1e-6 else round(pdiff * fill_abs_qty * mult * fx_rate, 2)
+                entry_comm_share = (min(fill_abs_qty, pos) / pos) * open_comm if pos > 1e-6 else 0.0
+                open_comm = max(0.0, open_comm - entry_comm_share)
+                fill["_gross_pnl"] = (
+                    round(pnl + comm + entry_comm_share, 2)
+                    if abs(pnl) > 1e-6
+                    else round(pdiff * fill_abs_qty * mult * fx_rate, 2)
+                )
                 fill_notional = prev_entry_price * fill_abs_qty * mult * fx_rate
-                fill_net_pnl = pnl if abs(pnl) > 1e-6 else (fill["_gross_pnl"] - comm)
+                fill_net_pnl = pnl if abs(pnl) > 1e-6 else (fill["_gross_pnl"] - comm - entry_comm_share)
                 fill["_roi_pct"] = round((fill_net_pnl / fill_notional) * 100.0, 2) if fill_notional > 0 else fill["_gross_roi_pct"]
                 current_trade["exit_qty"] += fill_abs_qty
                 current_trade["exit_val"] += fill_abs_qty * price
@@ -2289,8 +2297,12 @@ def group_executions_to_trades(executions: List[Dict[str, Any]]) -> List[Dict[st
                 current_trade["trade_date"] = date_str
                 if pos <= 0:
                     pos = 0.0
+                    open_comm = 0.0
                 else:
                     pos -= fill_abs_qty
+                    if pos <= 1e-6:
+                        pos = 0.0
+                        open_comm = 0.0
 
             if abs(pos) < 1e-6:
                 # Closed round-trip

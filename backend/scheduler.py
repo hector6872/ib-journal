@@ -182,7 +182,12 @@ class SyncScheduler:
         now = datetime.now(timezone.utc)
         last = last_api if last_api.tzinfo else last_api.replace(tzinfo=timezone.utc)
         elapsed = (now - last).total_seconds()
-        remaining = int(SYNC_COOLDOWN_SECONDS - elapsed)
+        cooldown_window = (
+            max(SYNC_COOLDOWN_SECONDS, 3600)
+            if self.last_error_code == "ERR_IBKR_TOO_MANY_FAILURES"
+            else SYNC_COOLDOWN_SECONDS
+        )
+        remaining = int(cooldown_window - elapsed)
         return max(0, remaining)
 
     def calculate_next_sync_time(self, now: Optional[datetime] = None) -> datetime:
@@ -380,6 +385,7 @@ class SyncScheduler:
                     first_classified = classify_ibkr_error(raw_exceptions[0])
                     first_code = first_classified["error_code"]
                     first_params = first_classified["error_params"]
+                self.last_api_sync_time = now
                 self.last_error_code = first_code
                 self.last_error_params = first_params
                 next_retry = self._schedule_next_sync_after_failure(first_code)
@@ -453,6 +459,7 @@ class SyncScheduler:
 
         except Exception as e:
             classified = classify_ibkr_error(e)
+            self.last_api_sync_time = datetime.now(timezone.utc)
             self.last_sync_status = "failed"
             self.last_sync_message = classified["message"]
             self.last_error_code = classified["error_code"]

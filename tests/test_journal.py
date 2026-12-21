@@ -1825,6 +1825,22 @@ class TestNormalizationAndDeduplication(unittest.TestCase):
             scheduler.next_sync_time,
             datetime.now(timezone.utc) + timedelta(minutes=59),
         )
+        # Manual sync cooldown should also block for ~60 minutes on 1025
+        self.assertGreater(scheduler.get_cooldown_remaining_seconds(), 3500)
+
+        # Generic failure should still apply standard cooldown (default 300s)
+        with patch("backend.scheduler.is_ibkr_configured", return_value=True), \
+             patch("backend.scheduler.IBKR_TRADE_QUERY_ID", "1664448"), \
+             patch("backend.scheduler.IBKR_ACTIVITY_QUERY_ID", ""), \
+             patch("backend.scheduler.IBKRFlexClient") as mock_client_cls:
+            mock_client = mock_client_cls.return_value
+            mock_client.fetch_statement_xml = AsyncMock(side_effect=RuntimeError("IBKR request timed out"))
+            res_timeout = asyncio.run(scheduler.execute_sync(sync_type="manual"))
+
+        self.assertEqual(res_timeout["error_code"], "ERR_IBKR_TIMEOUT")
+        cooldown_timeout = scheduler.get_cooldown_remaining_seconds()
+        self.assertGreater(cooldown_timeout, 0)
+        self.assertLessEqual(cooldown_timeout, 300)
 
 
 if __name__ == "__main__":

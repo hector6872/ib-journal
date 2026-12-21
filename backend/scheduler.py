@@ -451,10 +451,11 @@ class SyncScheduler:
                 self.last_sync_message = f"Synchronized {recs_str} successfully ({scope_str})."
 
             if rate_limited_err:
-                self._schedule_next_sync_after_failure(rate_limited_err["error_code"])
+                next_sync_dt = self._schedule_next_sync_after_failure(rate_limited_err["error_code"])
             else:
                 self.consecutive_failures = 0
-                self.next_sync_time = self.calculate_next_sync_time()
+                next_sync_dt = self.calculate_next_sync_time()
+                self.next_sync_time = next_sync_dt
 
             logger.info(self.last_sync_message)
             return {
@@ -465,7 +466,7 @@ class SyncScheduler:
                 "trades_count": total_trades_count,
                 "cash_count": total_cash_count,
                 "last_sync_time": self.last_sync_time.isoformat(),
-                "next_sync_time": self.next_sync_time.isoformat(),
+                "next_sync_time": next_sync_dt.isoformat(),
                 "next_daily_sync_time": self.calculate_next_daily_sync_time().isoformat(),
             }
 

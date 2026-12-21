@@ -413,11 +413,20 @@ class SyncScheduler:
                     (sync_type, total_trades_count),
                 )
 
+            rate_limited_err = next(
+                (c for c in (classify_ibkr_error(e) for e in raw_exceptions) if c["error_code"] == "ERR_IBKR_TOO_MANY_FAILURES"),
+                None,
+            )
+
             self.last_sync_time = now
             self.last_api_sync_time = now
             self.last_sync_status = "success"
-            self.last_error_code = None
-            self.last_error_params = {}
+            if rate_limited_err:
+                self.last_error_code = rate_limited_err["error_code"]
+                self.last_error_params = rate_limited_err["error_params"]
+            else:
+                self.last_error_code = None
+                self.last_error_params = {}
             self.last_status_code = "STATUS_SYNC_SUCCESS" if not errors else "STATUS_SYNC_PARTIAL"
             self.last_status_params = {
                 "trades": total_trades_count,
@@ -441,8 +450,11 @@ class SyncScheduler:
             else:
                 self.last_sync_message = f"Synchronized {recs_str} successfully ({scope_str})."
 
-            self.consecutive_failures = 0
-            self.next_sync_time = self.calculate_next_sync_time()
+            if rate_limited_err:
+                self._schedule_next_sync_after_failure(rate_limited_err["error_code"])
+            else:
+                self.consecutive_failures = 0
+                self.next_sync_time = self.calculate_next_sync_time()
 
             logger.info(self.last_sync_message)
             return {

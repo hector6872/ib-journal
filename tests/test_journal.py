@@ -1842,6 +1842,38 @@ class TestNormalizationAndDeduplication(unittest.TestCase):
         self.assertGreater(cooldown_timeout, 0)
         self.assertLessEqual(cooldown_timeout, 300)
 
+    def test_scheduler_partial_success_with_1025_keeps_backoff_and_cooldown(self):
+        import asyncio
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, patch
+        from backend.scheduler import SyncScheduler
+
+        scheduler = SyncScheduler()
+
+        async def fake_fetch(query_id=None):
+            if query_id == "1664448":
+                raise RuntimeError("IBKR Flex Error 1025: Too many failed attempts. Please review your configuration.")
+            return "<FlexQueryResponse></FlexQueryResponse>"
+
+        with patch("backend.scheduler.is_ibkr_configured", return_value=True), \
+             patch("backend.scheduler.IBKR_TRADE_QUERY_ID", "1664448"), \
+             patch("backend.scheduler.IBKR_ACTIVITY_QUERY_ID", "1661343"), \
+             patch("backend.scheduler.IBKRFlexClient") as mock_client_cls:
+            mock_client = mock_client_cls.return_value
+            mock_client.fetch_statement_xml = AsyncMock(side_effect=fake_fetch)
+            mock_client.parse_trades_xml.return_value = []
+            mock_client.parse_cash_transactions_xml.return_value = []
+            mock_client.parse_open_positions_xml.return_value = None
+            result = asyncio.run(scheduler.execute_sync(sync_type="manual"))
+
+        self.assertEqual(result["status"], "partial_success")
+        self.assertEqual(scheduler.last_error_code, "ERR_IBKR_TOO_MANY_FAILURES")
+        self.assertGreater(scheduler.get_cooldown_remaining_seconds(), 3500)
+        self.assertGreater(
+            scheduler.next_sync_time,
+            datetime.now(timezone.utc) + timedelta(minutes=59),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

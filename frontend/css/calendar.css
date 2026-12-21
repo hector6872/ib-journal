@@ -272,7 +272,7 @@
     width: 100%;
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
-    padding-bottom: 4px;
+    padding: 2px 2px 4px;
 }
 
 @media (max-width: 768px) {
@@ -354,9 +354,11 @@
     background-color: var(--bg-hover);
 }
 
-.month-day-cell.today {
+.month-day-cell.today,
+.month-day-cell.cell-win.today,
+.month-day-cell.cell-loss.today {
     border-color: var(--color-accent);
-    box-shadow: 0 0 0 1px var(--color-accent);
+    box-shadow: inset 0 0 0 1px var(--color-accent);
 }
 
 /* Weekend Disabled / Inactive Styling */

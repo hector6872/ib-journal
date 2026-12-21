@@ -53,6 +53,12 @@ def classify_ibkr_error(err: Any) -> Dict[str, Any]:
             "error_params": {"code": 1014},
             "message": "IBKR Error 1014: Invalid/expired token",
         }
+    if "1025" in s or "Too many failed attempts" in s:
+        return {
+            "error_code": "ERR_IBKR_TOO_MANY_FAILURES",
+            "error_params": {"code": 1025},
+            "message": "IBKR Error 1025: Too many failed attempts (check Flex Query config)",
+        }
     if "1019" in s or "Statement is being generated" in s:
         return {
             "error_code": "ERR_IBKR_STATEMENT_GENERATING",
@@ -113,6 +119,7 @@ class SyncScheduler:
         self.last_cash_count: int = 0
         self.is_syncing: bool = False
         self.next_sync_time: Optional[datetime] = None
+        self.consecutive_failures: int = 0
         self._task: Optional[asyncio.Task] = None
 
     def is_market_hours(self, now: Optional[datetime] = None) -> bool:
@@ -175,7 +182,12 @@ class SyncScheduler:
         now = datetime.now(timezone.utc)
         last = last_api if last_api.tzinfo else last_api.replace(tzinfo=timezone.utc)
         elapsed = (now - last).total_seconds()
-        remaining = int(SYNC_COOLDOWN_SECONDS - elapsed)
+        cooldown_window = (
+            max(SYNC_COOLDOWN_SECONDS, 3600)
+            if self.last_error_code == "ERR_IBKR_TOO_MANY_FAILURES"
+            else SYNC_COOLDOWN_SECONDS
+        )
+        remaining = int(cooldown_window - elapsed)
         return max(0, remaining)
 
     def calculate_next_sync_time(self, now: Optional[datetime] = None) -> datetime:
@@ -243,6 +255,23 @@ class SyncScheduler:
         if now < target_today:
             return target_today
         return target_today + timedelta(days=1)
+
+    def _schedule_next_sync_after_failure(self, error_code: Optional[str]) -> datetime:
+        """Advances next_sync_time with backoff after a failed sync to avoid hammering IBKR every 30s."""
+        self.consecutive_failures += 1
+        normal_next = self.calculate_next_sync_time()
+        if error_code == "ERR_IBKR_TOO_MANY_FAILURES":
+            backoff_minutes = 60
+        else:
+            backoff_minutes = min(SYNC_INTERVAL_MINUTES * (2 ** min(self.consecutive_failures - 1, 3)), 60)
+
+        backoff_next = datetime.now(timezone.utc) + timedelta(minutes=backoff_minutes)
+        self.next_sync_time = max(normal_next, backoff_next)
+        logger.warning(
+            f"Rescheduling next intraday sync to {self.next_sync_time.isoformat()} "
+            f"(backoff: {backoff_minutes}m, consecutive failures: {self.consecutive_failures})."
+        )
+        return self.next_sync_time
 
     async def execute_sync(self, sync_type: str = "manual") -> Dict[str, Any]:
         """
@@ -356,13 +385,16 @@ class SyncScheduler:
                     first_classified = classify_ibkr_error(raw_exceptions[0])
                     first_code = first_classified["error_code"]
                     first_params = first_classified["error_params"]
+                self.last_api_sync_time = now
                 self.last_error_code = first_code
                 self.last_error_params = first_params
+                next_retry = self._schedule_next_sync_after_failure(first_code)
                 return {
                     "status": "failed",
                     "error_code": first_code,
                     "error_params": first_params,
                     "message": clean_msg,
+                    "next_sync_time": next_retry.isoformat(),
                 }
 
             # At least one query succeeded -> record sync history and resolve sync gaps
@@ -381,11 +413,20 @@ class SyncScheduler:
                     (sync_type, total_trades_count),
                 )
 
+            rate_limited_err = next(
+                (c for c in (classify_ibkr_error(e) for e in raw_exceptions) if c["error_code"] == "ERR_IBKR_TOO_MANY_FAILURES"),
+                None,
+            )
+
             self.last_sync_time = now
             self.last_api_sync_time = now
             self.last_sync_status = "success"
-            self.last_error_code = None
-            self.last_error_params = {}
+            if rate_limited_err:
+                self.last_error_code = rate_limited_err["error_code"]
+                self.last_error_params = rate_limited_err["error_params"]
+            else:
+                self.last_error_code = None
+                self.last_error_params = {}
             self.last_status_code = "STATUS_SYNC_SUCCESS" if not errors else "STATUS_SYNC_PARTIAL"
             self.last_status_params = {
                 "trades": total_trades_count,
@@ -409,7 +450,12 @@ class SyncScheduler:
             else:
                 self.last_sync_message = f"Synchronized {recs_str} successfully ({scope_str})."
 
-            self.next_sync_time = self.calculate_next_sync_time()
+            if rate_limited_err:
+                next_sync_dt = self._schedule_next_sync_after_failure(rate_limited_err["error_code"])
+            else:
+                self.consecutive_failures = 0
+                next_sync_dt = self.calculate_next_sync_time()
+                self.next_sync_time = next_sync_dt
 
             logger.info(self.last_sync_message)
             return {
@@ -420,22 +466,25 @@ class SyncScheduler:
                 "trades_count": total_trades_count,
                 "cash_count": total_cash_count,
                 "last_sync_time": self.last_sync_time.isoformat(),
-                "next_sync_time": self.next_sync_time.isoformat(),
+                "next_sync_time": next_sync_dt.isoformat(),
                 "next_daily_sync_time": self.calculate_next_daily_sync_time().isoformat(),
             }
 
         except Exception as e:
             classified = classify_ibkr_error(e)
+            self.last_api_sync_time = datetime.now(timezone.utc)
             self.last_sync_status = "failed"
             self.last_sync_message = classified["message"]
             self.last_error_code = classified["error_code"]
             self.last_error_params = classified["error_params"]
             logger.error(f"Sync failed: {e}")
+            next_retry = self._schedule_next_sync_after_failure(self.last_error_code)
             return {
                 "status": "failed",
                 "error_code": self.last_error_code,
                 "error_params": self.last_error_params,
                 "message": classified["message"],
+                "next_sync_time": next_retry.isoformat(),
             }
         finally:
             self.is_syncing = False

@@ -1789,6 +1789,43 @@ class TestNormalizationAndDeduplication(unittest.TestCase):
         closing_fill = next(f for f in day_trades if f["ib_exec_id"] == "SPY_CLOSE_2")
         self.assertAlmostEqual(closing_fill["_gross_pnl"], 10.00, places=2)
 
+    def test_classify_ibkr_error_1025(self):
+        from backend.scheduler import classify_ibkr_error
+        res = classify_ibkr_error("RuntimeError: IBKR Flex Error 1025: Too many failed attempts. Please review your configuration.")
+        self.assertEqual(res["error_code"], "ERR_IBKR_TOO_MANY_FAILURES")
+        self.assertEqual(res["error_params"], {"code": 1025})
+        self.assertIn("1025", res["message"])
+
+    def test_scheduler_failure_advances_next_sync_time_with_backoff(self):
+        import asyncio
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock, patch
+        from backend.scheduler import SyncScheduler
+
+        scheduler = SyncScheduler()
+        past_time = datetime.now(timezone.utc) - timedelta(minutes=5)
+        scheduler.next_sync_time = past_time
+
+        with patch("backend.scheduler.is_ibkr_configured", return_value=True), \
+             patch("backend.scheduler.IBKR_TRADE_QUERY_ID", "1664448"), \
+             patch("backend.scheduler.IBKR_ACTIVITY_QUERY_ID", ""), \
+             patch("backend.scheduler.IBKRFlexClient") as mock_client_cls:
+            mock_client = mock_client_cls.return_value
+            mock_client.fetch_statement_xml = AsyncMock(
+                side_effect=RuntimeError("IBKR Flex Error 1025: Too many failed attempts. Please review your configuration.")
+            )
+            result = asyncio.run(scheduler.execute_sync(sync_type="scheduled"))
+
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error_code"], "ERR_IBKR_TOO_MANY_FAILURES")
+        self.assertEqual(scheduler.consecutive_failures, 1)
+        self.assertIsNotNone(scheduler.next_sync_time)
+        # Should schedule at least ~60 minutes in the future so it never loops every 30s
+        self.assertGreater(
+            scheduler.next_sync_time,
+            datetime.now(timezone.utc) + timedelta(minutes=59),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

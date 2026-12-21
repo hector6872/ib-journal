@@ -53,6 +53,12 @@ def classify_ibkr_error(err: Any) -> Dict[str, Any]:
             "error_params": {"code": 1014},
             "message": "IBKR Error 1014: Invalid/expired token",
         }
+    if "1025" in s or "Too many failed attempts" in s:
+        return {
+            "error_code": "ERR_IBKR_TOO_MANY_FAILURES",
+            "error_params": {"code": 1025},
+            "message": "IBKR Error 1025: Too many failed attempts (check Flex Query config)",
+        }
     if "1019" in s or "Statement is being generated" in s:
         return {
             "error_code": "ERR_IBKR_STATEMENT_GENERATING",
@@ -113,6 +119,7 @@ class SyncScheduler:
         self.last_cash_count: int = 0
         self.is_syncing: bool = False
         self.next_sync_time: Optional[datetime] = None
+        self.consecutive_failures: int = 0
         self._task: Optional[asyncio.Task] = None
 
     def is_market_hours(self, now: Optional[datetime] = None) -> bool:
@@ -244,6 +251,23 @@ class SyncScheduler:
             return target_today
         return target_today + timedelta(days=1)
 
+    def _schedule_next_sync_after_failure(self, error_code: Optional[str]) -> datetime:
+        """Advances next_sync_time with backoff after a failed sync to avoid hammering IBKR every 30s."""
+        self.consecutive_failures += 1
+        normal_next = self.calculate_next_sync_time()
+        if error_code == "ERR_IBKR_TOO_MANY_FAILURES":
+            backoff_minutes = 60
+        else:
+            backoff_minutes = min(SYNC_INTERVAL_MINUTES * (2 ** min(self.consecutive_failures - 1, 3)), 60)
+
+        backoff_next = datetime.now(timezone.utc) + timedelta(minutes=backoff_minutes)
+        self.next_sync_time = max(normal_next, backoff_next)
+        logger.warning(
+            f"Rescheduling next intraday sync to {self.next_sync_time.isoformat()} "
+            f"(backoff: {backoff_minutes}m, consecutive failures: {self.consecutive_failures})."
+        )
+        return self.next_sync_time
+
     async def execute_sync(self, sync_type: str = "manual") -> Dict[str, Any]:
         """
         Executes synchronization against IBKR Flex Web Service.
@@ -358,11 +382,13 @@ class SyncScheduler:
                     first_params = first_classified["error_params"]
                 self.last_error_code = first_code
                 self.last_error_params = first_params
+                next_retry = self._schedule_next_sync_after_failure(first_code)
                 return {
                     "status": "failed",
                     "error_code": first_code,
                     "error_params": first_params,
                     "message": clean_msg,
+                    "next_sync_time": next_retry.isoformat(),
                 }
 
             # At least one query succeeded -> record sync history and resolve sync gaps
@@ -409,6 +435,7 @@ class SyncScheduler:
             else:
                 self.last_sync_message = f"Synchronized {recs_str} successfully ({scope_str})."
 
+            self.consecutive_failures = 0
             self.next_sync_time = self.calculate_next_sync_time()
 
             logger.info(self.last_sync_message)
@@ -431,11 +458,13 @@ class SyncScheduler:
             self.last_error_code = classified["error_code"]
             self.last_error_params = classified["error_params"]
             logger.error(f"Sync failed: {e}")
+            next_retry = self._schedule_next_sync_after_failure(self.last_error_code)
             return {
                 "status": "failed",
                 "error_code": self.last_error_code,
                 "error_params": self.last_error_params,
                 "message": classified["message"],
+                "next_sync_time": next_retry.isoformat(),
             }
         finally:
             self.is_syncing = False
